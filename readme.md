@@ -7,6 +7,9 @@ Let's find out!
 # Overview
 Turret flywheel shooter connected to twitch chat!
 
+<img width="890" height="1582" alt="image" src="https://github.com/user-attachments/assets/da4bae11-7564-4f8c-8a03-36631a27aa8d" />
+
+
 # Hardware
 
 ## Fly wheels
