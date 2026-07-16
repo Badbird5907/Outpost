@@ -522,7 +522,7 @@ static void handleMotorCommand(char *number_token, char *action, char *argument,
     }
 
     if (!forceMotorStop(*motor)) {
-      motors_pwm_ready = false;
+      forceMotorsStop();
       sendError("HARDWARE");
       return;
     }
@@ -549,7 +549,7 @@ static void handleMotorCommand(char *number_token, char *action, char *argument,
 
   if (requested_throttle == 0) {
     if (!forceMotorStop(*motor)) {
-      motors_pwm_ready = false;
+      forceMotorsStop();
       sendError("HARDWARE");
       return;
     }

@@ -398,6 +398,8 @@ class RobotRuntime:
             except RobotClientError as error:
                 self.ready.clear()
                 self.clear_queue()
+                async with self._lifecycle_lock:
+                    await self.client.close()
                 LOGGER.warning("Robot connection failed: %s", error)
                 await self._publish_status(
                     "Robot controller offline; chat commands are paused."

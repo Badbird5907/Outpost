@@ -1,11 +1,10 @@
-# ESP32 Servo and Dual-Motor Command Protocol
+# ESP32 Servo and Independent-Motor Command Protocol
 
-## Version 3
+## Version 4
 
-The ESP32-S3 joins an existing Wi-Fi network and exposes a TCP command server
-for one continuous-rotation servo and two ESC-driven motors. Version 3 adds
-simultaneous top/bottom motor start and stop commands while retaining the
-version 2 servo commands.
+The ESP32-S3 exposes a TCP command server for one continuous-rotation servo and
+two independently controlled ESC motors. Version 4 replaces the paired motor
+start command with per-motor commands.
 
 ## Network Transport
 
@@ -15,38 +14,26 @@ version 2 servo commands.
 - Authentication: none
 - Encryption: none
 
-This protocol is intended for a trusted local network. Any host that can reach
-TCP port `4242` can command the servo and both motors.
-
 When a client connects successfully, the ESP32 sends:
 
 ```text
-OK READY 3
+OK READY 4
 ```
 
-If another client connects while a control client is active, the ESP32 sends
-`ERR BUSY` and closes the new connection.
+An additional connection receives `ERR BUSY` and is closed.
 
-## Framing and Encoding
+## Framing
 
-- Commands and responses are ASCII text lines.
-- A line feed (`LF`, byte `0x0A`) terminates a packet.
-- `CRLF` input is accepted; carriage returns are ignored.
-- A command may contain at most 64 bytes, excluding `CR` and `LF`.
-- Keywords are case-insensitive. Responses use uppercase keywords.
+- Commands and responses are ASCII lines terminated by `LF`.
+- `CRLF` is accepted.
+- Keywords are case-insensitive.
 - Arguments are separated by spaces or horizontal tabs.
-- Empty or whitespace-only lines are ignored without a response.
-- Every other complete command receives exactly one response.
+- A command may contain at most 64 bytes before the line terminator.
+- Empty lines are ignored; every other complete command receives one response.
 
-If a command exceeds 64 bytes, the ESP32 discards bytes through the next line
-feed and responds with `ERR LINE_TOO_LONG`.
+Oversized lines receive `ERR LINE_TOO_LONG` after the terminating `LF`.
 
-## Continuous-Servo Model
-
-The servo is controlled by direction and speed, not position. Speed is an
-integer percentage from 0 through 100. A speed of 0 is equivalent to `STOP`.
-
-Default servo PWM and smoothing configuration:
+## Servo
 
 | Setting | Value |
 | --- | ---: |
@@ -57,76 +44,24 @@ Default servo PWM and smoothing configuration:
 | Maximum pulse | 2000 us |
 | Slew rate | 200 percentage points/second |
 
-The firmware linearly maps speed between the stop pulse and the appropriate
-pulse endpoint. On the current mechanism, the minimum pulse is clockwise and
-the maximum pulse is counterclockwise. Set `SERVO_REVERSE_DIRECTION` to `true`
-if those directions are reversed on the hardware.
+The minimum pulse is currently clockwise and the maximum pulse is
+counterclockwise. `SERVO STOP` decelerates through the normal slew limiter.
 
-The servo slew limiter operates on signed speed. It ramps through zero during a
-direction reversal. A normal `SERVO STOP` uses this slew limiter.
-
-## Dual-Motor Model
-
-The top and bottom motors are controlled as one pair. There are no protocol
-commands for running only one motor. Both motors always receive the same target
-pulse and the same slew-limited pulse update in one controller loop.
-
-Default motor PWM and safety configuration:
-
-| Setting | Top motor | Bottom motor |
-| --- | ---: | ---: |
-| Signal GPIO | 4 | 5 |
-| PWM frequency | 50 Hz | 50 Hz |
-| Zero-throttle pulse | 1000 us | 1000 us |
-| Full-scale pulse | 2000 us | 2000 us |
-| Maximum allowed throttle | 35% | 35% |
-| Maximum allowed pulse | 1350 us | 1350 us |
-
-The motor ramp-up rate is 100 us/second, so a start from 0% to the 35% safety
-limit takes approximately 3.5 seconds. Non-emergency target reductions use a
-250 us/second ramp-down rate. The timing calculation preserves fractional
-progress and caps elapsed time after a controller stall so it cannot produce a
-large catch-up throttle jump.
-
-`MOTORS STOP`, a TCP connection loss, or a Wi-Fi loss immediately writes the
-1000 us zero-throttle pulse to both motors. These safety stops bypass the normal
-ramp-down behavior.
-
-## Commands
-
-### Move Servo Clockwise
+### Move Servo
 
 ```text
 SERVO MOVE CW <speed>
-```
-
-`<speed>` is an integer from 0 through 100.
-
-Successful response:
-
-```text
-OK SERVO CW <speed>
-```
-
-A speed of 0 returns:
-
-```text
-OK SERVO STOP
-```
-
-### Move Servo Counterclockwise
-
-```text
 SERVO MOVE CCW <speed>
 ```
 
-`<speed>` is an integer from 0 through 100.
-
-Successful response:
+`<speed>` is an integer from 0 through 100. Successful responses are:
 
 ```text
+OK SERVO CW <speed>
 OK SERVO CCW <speed>
 ```
+
+A speed of zero returns `OK SERVO STOP`.
 
 ### Stop Servo
 
@@ -134,35 +69,54 @@ OK SERVO CCW <speed>
 SERVO STOP
 ```
 
-Response:
+Response: `OK SERVO STOP`.
+
+## Independent Motors
+
+| Setting | Motor 1 / top | Motor 2 / bottom |
+| --- | ---: | ---: |
+| Signal GPIO | 4 | 5 |
+| PWM frequency | 50 Hz | 50 Hz |
+| Zero-throttle pulse | 1000 us | 1000 us |
+| Full-scale pulse | 2000 us | 2000 us |
+| Maximum allowed throttle | 35% | 35% |
+| Maximum allowed pulse | 1350 us | 1350 us |
+| Ramp-up rate | 200 us/s (20%/s) | 100 us/s (10%/s) |
+| Ramp-down rate | 250 us/s | 250 us/s |
+
+Each motor has independent target, applied pulse, fractional slew progress, and
+stall protection. A write failure on either motor stops both outputs and marks
+the motor subsystem unavailable.
+
+The Twitch bot starts motor 2 at 18% whenever it establishes a fresh controller
+connection. It waits approximately 1.8 seconds for motor 2 to reach that target
+before accepting viewer actions. This is bot policy rather than automatic
+firmware startup behavior.
+
+### Start One Motor
 
 ```text
-OK SERVO STOP
+MOTOR <number> START <throttle>
 ```
 
-The servo decelerates smoothly to its configured stop pulse.
+- `<number>` is `1` or `2`.
+- `<throttle>` is an integer from 0 through 35.
+- Zero immediately stops the selected motor.
 
-### Start Both Motors
+Successful responses:
 
 ```text
-MOTORS START <throttle>
+OK MOTOR <number> START <throttle>
+OK MOTOR <number> STOP
 ```
 
-`<throttle>` is an integer from 0 through 35. Both motors ramp toward the
-requested throttle together. A throttle of 0 is treated as an immediate motor
-stop.
-
-Successful response for a non-zero target:
+### Stop One Motor
 
 ```text
-OK MOTORS START <throttle>
+MOTOR <number> STOP
 ```
 
-A throttle of 0 returns:
-
-```text
-OK MOTORS STOP
-```
+Response: `OK MOTOR <number> STOP`.
 
 ### Stop Both Motors
 
@@ -170,27 +124,14 @@ OK MOTORS STOP
 MOTORS STOP
 ```
 
-Response:
+Response: `OK MOTORS STOP`.
 
-```text
-OK MOTORS STOP
-```
+All explicit motor stop commands immediately write the 1000 us zero-throttle
+pulse and bypass ramp-down.
 
-Both motor outputs are set to their zero-throttle pulse immediately.
+## Connectivity Check
 
-### Connectivity Check
-
-```text
-PING
-```
-
-Response:
-
-```text
-OK PONG
-```
-
-`PING` does not change servo or motor state.
+`PING` returns `OK PONG` without changing actuator state.
 
 ## Errors
 
@@ -198,64 +139,46 @@ OK PONG
 | --- | --- |
 | `ERR BAD_COMMAND` | The command or operation keyword is unknown. |
 | `ERR BAD_ARGUMENT` | An argument is missing, malformed, or unexpected. |
-| `ERR RANGE` | Servo speed or motor throttle is outside its allowed range. |
-| `ERR LINE_TOO_LONG` | The command exceeded the 64-byte limit. |
-| `ERR BUSY` | Another control client is already connected. |
-| `ERR HARDWARE` | A required servo or motor PWM output is unavailable. |
+| `ERR RANGE` | Motor number, motor throttle, or servo speed is out of range. |
+| `ERR LINE_TOO_LONG` | The command exceeded 64 bytes. |
+| `ERR BUSY` | Another control client is connected. |
+| `ERR HARDWARE` | A required PWM output is unavailable. |
 
-After a command error, the connection remains open except for `ERR BUSY`, which
-is followed by connection closure.
+## Startup and Safety Stops
 
-## Startup and Connection Loss
+At firmware startup, GPIO6 is held low and servo PWM remains inactive until the
+first non-zero servo move. Motor PWM is attached on GPIO4 and GPIO5 at the 1000
+us zero-throttle pulse so both ESCs can arm.
 
-At startup, GPIO6 is held low and servo PWM remains inactive. The first non-zero
-servo move command attaches servo PWM at the stop pulse, then ramps toward the
-requested speed. A `SERVO STOP` received before the first move does not activate
-servo PWM.
+TCP connection loss or Wi-Fi loss immediately forces the servo stop pulse and
+zero throttle on both motors. The Twitch bot uses this connection-loss behavior
+for emergency stops. A moderator `!stop` is latched: it closes the connection,
+clears queued actions, and does not reconnect until the bot is restarted.
 
-Motor PWM is attached during startup on GPIO4 and GPIO5. Both outputs
-continuously send the 1000 us zero-throttle pulse so the ESCs can arm before a
-motor start command is accepted.
-
-Closing the active TCP connection or losing Wi-Fi immediately stops the servo
-and both motors. The next accepted commands start from stopped state and ramp
-normally.
-
-There is no command inactivity timeout. While a client remains connected, the
-servo and motors continue toward or hold their most recent targets.
-
-## Example Session
+## Example
 
 ```text
-ESP32 -> OK READY 3
-Client -> PING
-ESP32 -> OK PONG
-Client -> MOTORS START 25
-ESP32 -> OK MOTORS START 25
+ESP32 -> OK READY 4
+Client -> MOTOR 2 START 18
+ESP32 -> OK MOTOR 2 START 18
+Client -> MOTOR 1 START 18
+ESP32 -> OK MOTOR 1 START 18
+Client -> MOTOR 1 STOP
+ESP32 -> OK MOTOR 1 STOP
 Client -> SERVO MOVE CW 40
 ESP32 -> OK SERVO CW 40
 Client -> MOTORS STOP
 ESP32 -> OK MOTORS STOP
-Client -> SERVO STOP
-ESP32 -> OK SERVO STOP
-Client -> MOTORS START 36
-ESP32 -> ERR RANGE
 ```
 
-The `Client ->` and `ESP32 ->` prefixes illustrate direction and are not
-transmitted.
+The direction prefixes illustrate traffic direction and are not transmitted.
 
 ## Electrical Requirements
 
-- GPIO4 is the top motor ESC signal.
-- GPIO5 is the bottom motor ESC signal.
+- GPIO4 is the motor 1/top ESC signal.
+- GPIO5 is the motor 2/bottom ESC signal.
 - GPIO6 is the continuous-rotation servo signal.
-- Do not power a servo or ESC from a GPIO pin.
-- Power the motors, ESCs, and servo from supplies appropriate for their voltage
-  and current requirements.
-- Connect all external supply grounds to ESP32 ground.
-- Use external pull-down resistors where required to keep signal lines safe
-  while the ESP32 is in reset.
-- Confirm that GPIO4, GPIO5, and GPIO6 are available on the specific ESP32-S3
-  board.
-- Calibrate stop and throttle pulse values before operating a loaded mechanism.
+- Do not power a servo or ESC from a GPIO.
+- Use appropriate external supplies and connect all grounds to ESP32 ground.
+- Use external pull-downs where needed to keep signals safe during reset.
+- Bench-test unloaded before operating the complete mechanism.

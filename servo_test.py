@@ -273,7 +273,7 @@ def add_move_parser(commands, direction: str) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Test the ESP32 TCP servo and dual-motor controller."
+        description="Test the ESP32 TCP servo and independent-motor controller."
     )
     parser.add_argument("host", help="ESP32 IP address or hostname")
     parser.add_argument(

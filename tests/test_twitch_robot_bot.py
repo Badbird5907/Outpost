@@ -72,6 +72,20 @@ class FailingMoveRobotClient(FakeRobotClient):
         return f"OK SERVO {direction} {speed}"
 
 
+class FailingBaselineRobotClient(FakeRobotClient):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failed = False
+
+    async def start_motor(self, motor: int, throttle: int) -> str:
+        self.calls.append(("start_motor", motor, throttle))
+        if motor == 2 and not self.failed:
+            self.failed = True
+            self.connected = False
+            raise RobotUnavailableError("simulated motor 2 startup failure")
+        return f"OK MOTOR {motor} START {throttle}"
+
+
 def make_config() -> BotConfig:
     return BotConfig(
         twitch_client_id="client",
@@ -174,7 +188,7 @@ class RobotRuntimeTests(unittest.IsolatedAsyncioTestCase):
             sleeper=sleeper,
         )
         await runtime.start()
-        await asyncio.wait_for(runtime.ready.wait(), timeout=1.0)
+        await asyncio.wait_for(runtime.ready.wait(), timeout=1.5)
 
         timestamp = datetime.now(UTC)
         runtime.enqueue(
@@ -305,6 +319,7 @@ class RobotRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runtime.queue.qsize(), 0)
         self.assertFalse(runtime.ready.is_set())
         self.assertFalse(client.connected)
+        self.assertFalse(runtime._reconnect_allowed.is_set())
         self.assertIn(
             "Emergency stop latched; restart the bot to resume controls.",
             statuses,
@@ -352,6 +367,28 @@ class RobotRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runtime.queue.qsize(), 0)
         moves = [call for call in client.calls if call[0] == "move_servo"]
         self.assertEqual(moves, [("move_servo", "CCW", 40)])
+        await runtime.stop()
+
+    async def test_motor_2_baseline_failure_reconnects_before_ready(self) -> None:
+        client = FailingBaselineRobotClient()
+
+        async def no_sleep(_duration: float) -> None:
+            return
+
+        runtime = RobotRuntime(
+            make_config(),
+            client=client,  # type: ignore[arg-type]
+            sleeper=no_sleep,
+        )
+        await runtime.start()
+        await asyncio.wait_for(runtime.ready.wait(), timeout=1.5)
+
+        starts = [call for call in client.calls if call[0] == "start_motor"]
+        self.assertEqual(
+            starts,
+            [("start_motor", 2, 18), ("start_motor", 2, 18)],
+        )
+        self.assertTrue(client.connected)
         await runtime.stop()
 
 

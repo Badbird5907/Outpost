@@ -11,7 +11,7 @@ from robot_client import (
 
 
 class RobotClientTests(unittest.IsolatedAsyncioTestCase):
-    async def test_protocol_v3_commands(self) -> None:
+    async def test_protocol_v4_commands(self) -> None:
         received: list[str] = []
         responses = {
             "PING": "OK PONG",

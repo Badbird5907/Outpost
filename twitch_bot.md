@@ -1,7 +1,7 @@
 # Twitch Chat Robot Bot
 
 The Python bot listens to one Twitch channel and translates viewer messages
-into protocol-v3 commands for `wifi_controller`.
+into protocol-v4 commands for `wifi_controller`.
 
 ## Viewer Commands
 
@@ -11,19 +11,24 @@ Commands are case-insensitive and must be the complete chat message.
 | --- | --- |
 | `left`, `l`, `!left`, `!l` | Servo counterclockwise at 40% for 0.5 seconds |
 | `right`, `r`, `!right`, `!r` | Servo clockwise at 40% for 0.5 seconds |
-| `shoot`, `s`, `!shoot`, `!s` | Both motors ramp to 15%, hold for 2 seconds, then stop |
+| `shoot`, `s`, `!shoot`, `!s` | Motor 1 ramps to 18%, holds for 2 seconds, then stops |
 | `!stop` | Broadcaster/moderator emergency stop |
 
 The bot runs one physical action at a time. Up to 15 additional actions wait in
 Twitch arrival order. If the queue is full, the oldest waiting action is
 discarded for the newest command. There are no per-viewer cooldowns.
 
-Shoot spin-up time is calculated from `SHOOT_THROTTLE_PERCENT` and
-`MOTOR_RAMP_PERCENT_PER_SECOND`, so changing the throttle automatically keeps
-the hold timer aligned with the configured firmware ramp.
+Whenever the bot establishes a controller connection, it ramps motor 2 to 18%
+and waits for the 1.8-second spin-up before viewer actions are accepted. Motor 2
+continues at 18% while the connection remains healthy.
+
+Spin-up times are calculated from the configured throttle and per-motor ramp
+rates. The defaults match firmware: motor 1 uses 20 percentage points per second
+and motor 2 uses 10 percentage points per second.
 
 `!stop` clears the queue and closes the robot TCP connection. Connection loss
-is the firmware's immediate stop path for the servo and both motors.
+is the firmware's immediate stop path for the servo and both motors. Emergency
+stop is latched; restart the bot to reconnect and resume motor 2.
 
 By default, messages authored by `TWITCH_BOT_ID` are ignored. If the broadcaster
 account is also being used as the bot account, set this in `.env` so its commands
@@ -80,7 +85,8 @@ dependencies and `uv add --dev <package>` for development tools.
 
 ## Runtime Safety
 
-- Chat commands are ignored until the ESP32 returns `OK READY 3`.
+- Chat commands are ignored until the ESP32 returns `OK READY 4` and motor 2
+  reaches its 18% baseline target.
 - Twitch EventSub duplicate message IDs are executed only once.
 - Robot failures clear the queue and pause commands until reconnection.
 - TCP reconnection uses exponential backoff up to 30 seconds.
