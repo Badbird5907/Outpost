@@ -1,5 +1,8 @@
 # Local credentials
 /wifi_servo_controller/secrets.h
+/wifi_controller/secrets.h
+.env
+.tio.tokens.json
 
 # Python build and cache artifacts
 __pycache__/

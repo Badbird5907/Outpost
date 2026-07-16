@@ -13,7 +13,7 @@
 #error "This sketch requires an ESP32 board. Select an ESP32-S3 board in Arduino IDE or arduino-cli."
 #endif
 
-static const uint8_t SERVO_PIN = 5;
+static const uint8_t SERVO_PIN = 6;
 static const uint32_t SERVO_PWM_HZ = 50;
 
 // Calibrate these values for the specific continuous-rotation servo. With the

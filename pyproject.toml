@@ -1,0 +1,28 @@
+[project]
+name = "outpost-twitch-robot"
+version = "0.1.0"
+description = "Twitch chat controller for the Outpost ESP32 robot"
+readme = "twitch_bot.md"
+requires-python = ">=3.11"
+dependencies = [
+    "python-dotenv>=1,<2",
+    "twitchio==3.2.2",
+]
+
+[project.scripts]
+twitch-robot = "twitch_robot_bot:main"
+
+[dependency-groups]
+dev = [
+    "ruff==0.15.22",
+]
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["robot_client", "twitch_robot_bot"]
+
+[tool.ruff]
+target-version = "py311"
