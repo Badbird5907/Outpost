@@ -1,0 +1,34 @@
+# Local credentials
+/wifi_servo_controller/secrets.h
+
+# Python build and cache artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+*.egg-info/
+.venv/
+venv/
+
+# Arduino, ESP32, and PlatformIO build artifacts
+build/
+.build/
+out/
+.pio/
+.arduinoIDE/
+cmake-build-*/
+*.o
+*.a
+*.d
+*.elf
+*.hex
+*.bin
+*.map
+
+# Temporary files
+*.tmp
+*.log
