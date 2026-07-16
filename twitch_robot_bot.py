@@ -68,9 +68,11 @@ class BotConfig:
     servo_speed_percent: int = 40
     servo_move_seconds: float = 0.5
     servo_settle_seconds: float = 0.25
-    shoot_throttle_percent: int = 15
+    shoot_throttle_percent: int = 18
     shoot_hold_seconds: float = 2.0
-    motor_ramp_percent_per_second: float = 10.0
+    motor_1_ramp_percent_per_second: float = 20.0
+    motor_2_base_throttle_percent: int = 18
+    motor_2_ramp_percent_per_second: float = 10.0
     robot_healthcheck_seconds: float = 5.0
 
     @classmethod
@@ -93,10 +95,14 @@ class BotConfig:
             servo_speed_percent=_env_int("SERVO_SPEED_PERCENT", 40),
             servo_move_seconds=_env_float("SERVO_MOVE_SECONDS", 0.5),
             servo_settle_seconds=_env_float("SERVO_SETTLE_SECONDS", 0.25),
-            shoot_throttle_percent=_env_int("SHOOT_THROTTLE_PERCENT", 15),
+            shoot_throttle_percent=_env_int("SHOOT_THROTTLE_PERCENT", 18),
             shoot_hold_seconds=_env_float("SHOOT_HOLD_SECONDS", 2.0),
-            motor_ramp_percent_per_second=_env_float(
-                "MOTOR_RAMP_PERCENT_PER_SECOND", 10.0
+            motor_1_ramp_percent_per_second=_env_float(
+                "MOTOR_1_RAMP_PERCENT_PER_SECOND", 20.0
+            ),
+            motor_2_base_throttle_percent=_env_int("MOTOR_2_BASE_THROTTLE_PERCENT", 18),
+            motor_2_ramp_percent_per_second=_env_float(
+                "MOTOR_2_RAMP_PERCENT_PER_SECOND", 10.0
             ),
             robot_healthcheck_seconds=_env_float("ROBOT_HEALTHCHECK_SECONDS", 5.0),
         )
@@ -115,6 +121,8 @@ class BotConfig:
             raise ValueError("SERVO_SPEED_PERCENT must be between 0 and 100")
         if not 0 <= self.shoot_throttle_percent <= 35:
             raise ValueError("SHOOT_THROTTLE_PERCENT must be between 0 and 35")
+        if not 0 <= self.motor_2_base_throttle_percent <= 35:
+            raise ValueError("MOTOR_2_BASE_THROTTLE_PERCENT must be between 0 and 35")
 
         positive_values = {
             "ROBOT_TIMEOUT_SECONDS": self.robot_timeout_seconds,
@@ -127,7 +135,8 @@ class BotConfig:
                 raise ValueError(f"{name} must be zero or greater")
         strictly_positive_values = {
             "ROBOT_TIMEOUT_SECONDS": self.robot_timeout_seconds,
-            "MOTOR_RAMP_PERCENT_PER_SECOND": self.motor_ramp_percent_per_second,
+            "MOTOR_1_RAMP_PERCENT_PER_SECOND": (self.motor_1_ramp_percent_per_second),
+            "MOTOR_2_RAMP_PERCENT_PER_SECOND": (self.motor_2_ramp_percent_per_second),
             "ROBOT_HEALTHCHECK_SECONDS": self.robot_healthcheck_seconds,
         }
         for name, value in strictly_positive_values.items():
@@ -138,7 +147,11 @@ class BotConfig:
 
     @property
     def shoot_spinup_seconds(self) -> float:
-        return self.shoot_throttle_percent / self.motor_ramp_percent_per_second
+        return self.shoot_throttle_percent / self.motor_1_ramp_percent_per_second
+
+    @property
+    def motor_2_spinup_seconds(self) -> float:
+        return self.motor_2_base_throttle_percent / self.motor_2_ramp_percent_per_second
 
 
 @dataclass(frozen=True)
@@ -327,7 +340,7 @@ class RobotRuntime:
     async def wait_idle(self) -> None:
         await self.queue.join()
 
-    async def emergency_stop(self) -> None:
+    async def emergency_stop(self, *, reconnect: bool = False) -> None:
         self._reconnect_allowed.clear()
         self.ready.clear()
         cleared = self.clear_queue()
@@ -343,11 +356,12 @@ class RobotRuntime:
             current.cancel()
             await asyncio.gather(current, return_exceptions=True)
 
-        try:
-            await self._publish_status(
-                "Emergency stop activated; robot controls are reconnecting."
-            )
-        finally:
+        if reconnect:
+            message = "Safety stop activated; robot controls are reconnecting."
+        else:
+            message = "Emergency stop latched; restart the bot to resume controls."
+        await self._publish_status(message)
+        if reconnect:
             self._reconnect_allowed.set()
             self._connection_wakeup.set()
 
@@ -374,6 +388,13 @@ class RobotRuntime:
                     if not self._reconnect_allowed.is_set():
                         continue
                     await self.client.connect()
+                    await self.client.start_motor(
+                        2, self.config.motor_2_base_throttle_percent
+                    )
+                await self.sleeper(self.config.motor_2_spinup_seconds)
+                if not self._reconnect_allowed.is_set() or not self.client.connected:
+                    continue
+                await self.client.ping()
             except RobotClientError as error:
                 self.ready.clear()
                 self.clear_queue()
@@ -457,13 +478,13 @@ class RobotRuntime:
     async def _execute_shoot(self) -> None:
         started = False
         try:
-            await self.client.start_motors(self.config.shoot_throttle_percent)
+            await self.client.start_motor(1, self.config.shoot_throttle_percent)
             started = True
             await self.sleeper(self.config.shoot_spinup_seconds)
             await self.sleeper(self.config.shoot_hold_seconds)
         finally:
             if started and self.client.connected:
-                await self.client.stop_motors()
+                await self.client.stop_motor(1)
 
     async def _mark_disconnected(self) -> None:
         self.ready.clear()
@@ -675,7 +696,7 @@ class TwitchRobotBot(commands.Bot):
             return
         LOGGER.warning("Twitch EventSub WebSocket closed: %r", payload)
         self._subscribed = False
-        await self.runtime.emergency_stop()
+        await self.runtime.emergency_stop(reconnect=True)
         self._start_subscription_retry()
 
     async def event_subscription_revoked(self, payload: object) -> None:

@@ -6,7 +6,7 @@ import asyncio
 from dataclasses import dataclass, field
 
 
-PROTOCOL_BANNER = "OK READY 3"
+PROTOCOL_BANNER = "OK READY 4"
 DEFAULT_ROBOT_PORT = 4242
 DEFAULT_TIMEOUT_SECONDS = 3.0
 MAX_RESPONSE_BYTES = 256
@@ -137,12 +137,23 @@ class AsyncRobotClient:
     async def stop_servo(self) -> str:
         return await self._expect("SERVO STOP", "OK SERVO STOP")
 
-    async def start_motors(self, throttle: int) -> str:
+    async def start_motor(self, motor: int, throttle: int) -> str:
+        if motor not in {1, 2}:
+            raise ValueError("motor number must be 1 or 2")
         if not 0 <= throttle <= 35:
             raise ValueError("motor throttle must be between 0 and 35")
 
-        expected = "OK MOTORS STOP" if throttle == 0 else f"OK MOTORS START {throttle}"
-        return await self._expect(f"MOTORS START {throttle}", expected)
+        expected = (
+            f"OK MOTOR {motor} STOP"
+            if throttle == 0
+            else f"OK MOTOR {motor} START {throttle}"
+        )
+        return await self._expect(f"MOTOR {motor} START {throttle}", expected)
+
+    async def stop_motor(self, motor: int) -> str:
+        if motor not in {1, 2}:
+            raise ValueError("motor number must be 1 or 2")
+        return await self._expect(f"MOTOR {motor} STOP", f"OK MOTOR {motor} STOP")
 
     async def stop_motors(self) -> str:
         return await self._expect("MOTORS STOP", "OK MOTORS STOP")

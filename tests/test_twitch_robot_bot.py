@@ -26,7 +26,7 @@ class FakeRobotClient:
     async def connect(self) -> str:
         self.connected = True
         self.calls.append(("connect",))
-        return "OK READY 3"
+        return "OK READY 4"
 
     async def close(self) -> None:
         self.connected = False
@@ -45,9 +45,13 @@ class FakeRobotClient:
         self.calls.append(("stop_servo",))
         return "OK SERVO STOP"
 
-    async def start_motors(self, throttle: int) -> str:
-        self.calls.append(("start_motors", throttle))
-        return f"OK MOTORS START {throttle}"
+    async def start_motor(self, motor: int, throttle: int) -> str:
+        self.calls.append(("start_motor", motor, throttle))
+        return f"OK MOTOR {motor} START {throttle}"
+
+    async def stop_motor(self, motor: int) -> str:
+        self.calls.append(("stop_motor", motor))
+        return f"OK MOTOR {motor} STOP"
 
     async def stop_motors(self) -> str:
         self.calls.append(("stop_motors",))
@@ -204,22 +208,26 @@ class RobotRuntimeTests(unittest.IsolatedAsyncioTestCase):
             in {
                 "move_servo",
                 "stop_servo",
-                "start_motors",
-                "stop_motors",
+                "start_motor",
+                "stop_motor",
             }
         ]
         self.assertEqual(
             physical_calls,
             [
+                ("start_motor", 2, 18),
                 ("move_servo", "CCW", 40),
                 ("stop_servo",),
                 ("move_servo", "CW", 40),
                 ("stop_servo",),
-                ("start_motors", 15),
-                ("stop_motors",),
+                ("start_motor", 1, 18),
+                ("stop_motor", 1),
             ],
         )
-        self.assertEqual(sleeps, [0.5, 0.25, 0.5, 0.25, 1.5, 2.0])
+        self.assertEqual(
+            sleeps,
+            [1.8, 0.5, 0.25, 0.5, 0.25, 0.9, 2.0],
+        )
 
     async def test_queue_drops_oldest_waiting_action_at_fifteen(self) -> None:
         client = FakeRobotClient()
@@ -298,17 +306,21 @@ class RobotRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(runtime.ready.is_set())
         self.assertFalse(client.connected)
         self.assertIn(
-            "Emergency stop activated; robot controls are reconnecting.",
+            "Emergency stop latched; restart the bot to resume controls.",
             statuses,
         )
 
     async def test_robot_failure_clears_pending_actions_and_reconnects(self) -> None:
         client = FailingMoveRobotClient()
         config = make_config()
+
+        async def no_sleep(_duration: float) -> None:
+            return
+
         runtime = RobotRuntime(
             config,
             client=client,  # type: ignore[arg-type]
-            sleeper=asyncio.sleep,
+            sleeper=no_sleep,
         )
         await runtime.start()
         await asyncio.wait_for(runtime.ready.wait(), timeout=1.0)

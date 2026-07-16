@@ -16,8 +16,8 @@
 static const uint8_t SERVO_PIN = 6;
 static const uint32_t SERVO_PWM_HZ = 50;
 
-static const uint8_t TOP_MOTOR_PIN = 4;
-static const uint8_t BOTTOM_MOTOR_PIN = 5;
+static const uint8_t MOTOR_1_PIN = 4;
+static const uint8_t MOTOR_2_PIN = 5;
 static const uint32_t MOTOR_PWM_HZ = 50;
 static const uint8_t MOTOR_PWM_RESOLUTION_BITS = 14;
 static const uint16_t MOTOR_STOP_PULSE_US = 1000;
@@ -28,13 +28,16 @@ static const uint16_t MOTOR_MAX_RUN_PULSE_US =
     ((MOTOR_FULL_PULSE_US - MOTOR_STOP_PULSE_US) *
      MOTOR_MAX_THROTTLE_PERCENT) /
         100;
-static const uint16_t MOTOR_SLEW_UP_US_PER_SECOND = 100;
+// One throttle percentage point is 10 us. Motor 1 ramps at 20 percentage
+// points/second for shoot; motor 2 ramps at 10 percentage points/second.
+static const uint16_t MOTOR_1_SLEW_UP_US_PER_SECOND = 200;
+static const uint16_t MOTOR_2_SLEW_UP_US_PER_SECOND = 100;
 static const uint16_t MOTOR_SLEW_DOWN_US_PER_SECOND = 250;
 static const uint32_t MOTOR_MAX_SLEW_UPDATE_US = 50000;
 
-static_assert(TOP_MOTOR_PIN != BOTTOM_MOTOR_PIN,
+static_assert(MOTOR_1_PIN != MOTOR_2_PIN,
               "Motor PWM pins must be different.");
-static_assert(TOP_MOTOR_PIN != SERVO_PIN && BOTTOM_MOTOR_PIN != SERVO_PIN,
+static_assert(MOTOR_1_PIN != SERVO_PIN && MOTOR_2_PIN != SERVO_PIN,
               "Motor PWM pins must not overlap the servo pin.");
 static_assert(MOTOR_MAX_RUN_PULSE_US <= MOTOR_FULL_PULSE_US,
               "Motor throttle limit exceeds the configured full pulse.");
@@ -66,14 +69,26 @@ static int32_t target_speed_milli_percent = 0;
 static int32_t applied_speed_milli_percent = 0;
 static uint32_t last_slew_update_ms = 0;
 static uint32_t last_wifi_attempt_ms = 0;
-static bool top_motor_attached = false;
-static bool bottom_motor_attached = false;
+
+struct MotorState {
+  uint8_t number;
+  uint8_t pin;
+  uint16_t slew_up_us_per_second;
+  bool attached;
+  uint16_t current_pulse_us;
+  uint16_t target_pulse_us;
+  uint32_t last_slew_update_us;
+  uint32_t slew_remainder;
+  bool slew_clock_initialized;
+};
+
+static MotorState motor_1 = {
+    1, MOTOR_1_PIN, MOTOR_1_SLEW_UP_US_PER_SECOND, false,
+    MOTOR_STOP_PULSE_US, MOTOR_STOP_PULSE_US, 0, 0, false};
+static MotorState motor_2 = {
+    2, MOTOR_2_PIN, MOTOR_2_SLEW_UP_US_PER_SECOND, false,
+    MOTOR_STOP_PULSE_US, MOTOR_STOP_PULSE_US, 0, 0, false};
 static bool motors_pwm_ready = false;
-static uint16_t motors_current_pulse_us = MOTOR_STOP_PULSE_US;
-static uint16_t motors_target_pulse_us = MOTOR_STOP_PULSE_US;
-static uint32_t motors_last_slew_update_us = 0;
-static uint32_t motors_slew_remainder = 0;
-static bool motors_slew_clock_initialized = false;
 
 static char command_buffer[MAX_COMMAND_BYTES + 1];
 static size_t command_length = 0;
@@ -105,134 +120,132 @@ static uint8_t motorPercentFromPulse(uint16_t pulse_us) {
                    (MOTOR_FULL_PULSE_US - MOTOR_STOP_PULSE_US));
 }
 
-static bool writeMotorPulse(uint16_t pulse_us) {
+static bool writeMotorPulse(MotorState &motor, uint16_t pulse_us) {
   const uint32_t duty = motorDutyFromPulseUs(pulse_us);
-  bool success = top_motor_attached && bottom_motor_attached;
+  if (!motor.attached || !ledcWrite(motor.pin, duty)) {
+    Serial.print("Failed to update motor ");
+    Serial.print(motor.number);
+    Serial.println(" PWM output.");
+    return false;
+  }
+  return true;
+}
 
-  if (top_motor_attached && !ledcWrite(TOP_MOTOR_PIN, duty)) {
-    success = false;
-  }
-  if (bottom_motor_attached && !ledcWrite(BOTTOM_MOTOR_PIN, duty)) {
-    success = false;
-  }
-
-  if (!success) {
-    Serial.println("Failed to update one or both motor PWM outputs.");
-  }
-  return success;
+static bool initializeMotor(MotorState &motor) {
+  pinMode(motor.pin, OUTPUT);
+  digitalWrite(motor.pin, LOW);
+  motor.attached =
+      ledcAttach(motor.pin, MOTOR_PWM_HZ, MOTOR_PWM_RESOLUTION_BITS);
+  motor.current_pulse_us = MOTOR_STOP_PULSE_US;
+  motor.target_pulse_us = MOTOR_STOP_PULSE_US;
+  motor.slew_remainder = 0;
+  motor.last_slew_update_us = micros();
+  motor.slew_clock_initialized = true;
+  return motor.attached && writeMotorPulse(motor, MOTOR_STOP_PULSE_US);
 }
 
 static bool initializeMotorPwm() {
-  pinMode(TOP_MOTOR_PIN, OUTPUT);
-  digitalWrite(TOP_MOTOR_PIN, LOW);
-  pinMode(BOTTOM_MOTOR_PIN, OUTPUT);
-  digitalWrite(BOTTOM_MOTOR_PIN, LOW);
-
-  top_motor_attached =
-      ledcAttach(TOP_MOTOR_PIN, MOTOR_PWM_HZ, MOTOR_PWM_RESOLUTION_BITS);
-  bottom_motor_attached =
-      ledcAttach(BOTTOM_MOTOR_PIN, MOTOR_PWM_HZ, MOTOR_PWM_RESOLUTION_BITS);
-
-  motors_current_pulse_us = MOTOR_STOP_PULSE_US;
-  motors_target_pulse_us = MOTOR_STOP_PULSE_US;
-  motors_slew_remainder = 0;
-  motors_last_slew_update_us = micros();
-  motors_slew_clock_initialized = true;
-  motors_pwm_ready = top_motor_attached && bottom_motor_attached &&
-                     writeMotorPulse(MOTOR_STOP_PULSE_US);
+  const bool motor_1_ready = initializeMotor(motor_1);
+  const bool motor_2_ready = initializeMotor(motor_2);
+  motors_pwm_ready = motor_1_ready && motor_2_ready;
 
   if (!motors_pwm_ready) {
     Serial.println("Failed to attach both motor PWM outputs.");
     return false;
   }
 
-  Serial.println("Top and bottom motor PWM attached at zero throttle.");
+  Serial.println("Motor 1 and motor 2 PWM attached at zero throttle.");
   return true;
 }
 
-static bool forceMotorsStop() {
-  motors_current_pulse_us = MOTOR_STOP_PULSE_US;
-  motors_target_pulse_us = MOTOR_STOP_PULSE_US;
-  motors_slew_remainder = 0;
-  motors_last_slew_update_us = micros();
-  motors_slew_clock_initialized = true;
-  const bool success = writeMotorPulse(MOTOR_STOP_PULSE_US);
-  if (!success) {
-    motors_pwm_ready = false;
-  }
-  return success;
+static bool forceMotorStop(MotorState &motor) {
+  motor.current_pulse_us = MOTOR_STOP_PULSE_US;
+  motor.target_pulse_us = MOTOR_STOP_PULSE_US;
+  motor.slew_remainder = 0;
+  motor.last_slew_update_us = micros();
+  motor.slew_clock_initialized = true;
+  return writeMotorPulse(motor, MOTOR_STOP_PULSE_US);
 }
 
-static bool setMotorsTargetPercent(uint8_t throttle_percent) {
-  if (!motors_pwm_ready) {
+static bool forceMotorsStop() {
+  const bool motor_1_stopped = forceMotorStop(motor_1);
+  const bool motor_2_stopped = forceMotorStop(motor_2);
+  if (!motor_1_stopped || !motor_2_stopped) {
+    motors_pwm_ready = false;
+    return false;
+  }
+  return true;
+}
+
+static bool setMotorTargetPercent(MotorState &motor,
+                                  uint8_t throttle_percent) {
+  if (!motors_pwm_ready || !motor.attached) {
     return false;
   }
 
-  motors_target_pulse_us = min(motorPulseFromPercent(throttle_percent),
-                               MOTOR_MAX_RUN_PULSE_US);
-  motors_slew_remainder = 0;
+  motor.target_pulse_us = min(motorPulseFromPercent(throttle_percent),
+                              MOTOR_MAX_RUN_PULSE_US);
+  motor.slew_remainder = 0;
 
-  Serial.print("Motor target: ");
+  Serial.print("Motor ");
+  Serial.print(motor.number);
+  Serial.print(" target: ");
   Serial.print(throttle_percent);
   Serial.print("% / ");
-  Serial.print(motors_target_pulse_us);
+  Serial.print(motor.target_pulse_us);
   Serial.println(" us");
   return true;
 }
 
-static void serviceMotorSlew() {
-  if (!motors_pwm_ready) {
+static void serviceMotorSlew(MotorState &motor) {
+  if (!motors_pwm_ready || !motor.attached) {
     return;
   }
 
   const uint32_t now_us = micros();
-  if (!motors_slew_clock_initialized) {
-    motors_last_slew_update_us = now_us;
-    motors_slew_clock_initialized = true;
+  if (!motor.slew_clock_initialized) {
+    motor.last_slew_update_us = now_us;
+    motor.slew_clock_initialized = true;
     return;
   }
 
-  uint32_t elapsed_us = now_us - motors_last_slew_update_us;
-  motors_last_slew_update_us = now_us;
+  uint32_t elapsed_us = now_us - motor.last_slew_update_us;
+  motor.last_slew_update_us = now_us;
   elapsed_us = min(elapsed_us, MOTOR_MAX_SLEW_UPDATE_US);
 
-  if (motors_current_pulse_us == motors_target_pulse_us) {
-    motors_slew_remainder = 0;
+  if (motor.current_pulse_us == motor.target_pulse_us) {
+    motor.slew_remainder = 0;
     return;
   }
 
   const uint32_t slew_rate =
-      motors_current_pulse_us < motors_target_pulse_us
-          ? MOTOR_SLEW_UP_US_PER_SECOND
+      motor.current_pulse_us < motor.target_pulse_us
+          ? motor.slew_up_us_per_second
           : MOTOR_SLEW_DOWN_US_PER_SECOND;
   const uint64_t scaled_step =
-      (uint64_t)slew_rate * elapsed_us + motors_slew_remainder;
+      (uint64_t)slew_rate * elapsed_us + motor.slew_remainder;
   const uint32_t max_step = scaled_step / 1000000ULL;
-  motors_slew_remainder = scaled_step % 1000000ULL;
+  motor.slew_remainder = scaled_step % 1000000ULL;
 
   if (max_step == 0) {
     return;
   }
 
-  if (motors_current_pulse_us < motors_target_pulse_us) {
-    const uint32_t distance =
-        motors_target_pulse_us - motors_current_pulse_us;
-    motors_current_pulse_us += min(max_step, distance);
+  if (motor.current_pulse_us < motor.target_pulse_us) {
+    const uint32_t distance = motor.target_pulse_us - motor.current_pulse_us;
+    motor.current_pulse_us += min(max_step, distance);
   } else {
-    const uint32_t distance =
-        motors_current_pulse_us - motors_target_pulse_us;
-    motors_current_pulse_us -= min(max_step, distance);
+    const uint32_t distance = motor.current_pulse_us - motor.target_pulse_us;
+    motor.current_pulse_us -= min(max_step, distance);
   }
 
-  if (motors_current_pulse_us == motors_target_pulse_us) {
-    motors_slew_remainder = 0;
+  if (motor.current_pulse_us == motor.target_pulse_us) {
+    motor.slew_remainder = 0;
   }
 
-  if (!writeMotorPulse(motors_current_pulse_us)) {
-    motors_target_pulse_us = MOTOR_STOP_PULSE_US;
-    motors_current_pulse_us = MOTOR_STOP_PULSE_US;
-    motors_slew_remainder = 0;
-    writeMotorPulse(MOTOR_STOP_PULSE_US);
+  if (!writeMotorPulse(motor, motor.current_pulse_us)) {
+    forceMotorStop(motor_1);
+    forceMotorStop(motor_2);
     motors_pwm_ready = false;
   }
 }
@@ -408,14 +421,26 @@ static void sendServoTargetState() {
   active_client.write('\n');
 }
 
-static void sendMotorsTargetState() {
-  if (motors_target_pulse_us == MOTOR_STOP_PULSE_US) {
-    sendLine(active_client, "OK MOTORS STOP");
+static MotorState *motorByNumber(long number) {
+  if (number == 1) {
+    return &motor_1;
+  }
+  if (number == 2) {
+    return &motor_2;
+  }
+  return nullptr;
+}
+
+static void sendMotorTargetState(const MotorState &motor) {
+  active_client.print("OK MOTOR ");
+  active_client.print(motor.number);
+  if (motor.target_pulse_us == MOTOR_STOP_PULSE_US) {
+    active_client.println(" STOP");
     return;
   }
 
-  active_client.print("OK MOTORS START ");
-  active_client.print(motorPercentFromPulse(motors_target_pulse_us));
+  active_client.print(" START ");
+  active_client.print(motorPercentFromPulse(motor.target_pulse_us));
   active_client.write('\n');
 }
 
@@ -471,24 +496,37 @@ static void handleServoCommand(char *action, char *argument1,
   sendServoTargetState();
 }
 
-static void handleMotorsCommand(char *action, char *argument, char *extra1,
-                                char *extra2) {
+static void handleMotorCommand(char *number_token, char *action, char *argument,
+                               char *extra) {
+  long motor_number = 0;
+  if (!parseInteger(number_token, motor_number)) {
+    sendError("BAD_ARGUMENT");
+    return;
+  }
+
+  MotorState *motor = motorByNumber(motor_number);
+  if (motor == nullptr) {
+    sendError("RANGE");
+    return;
+  }
+
   if (action == nullptr) {
     sendError("BAD_ARGUMENT");
     return;
   }
 
   if (tokenEquals(action, "STOP")) {
-    if (argument != nullptr || extra1 != nullptr || extra2 != nullptr) {
+    if (argument != nullptr || extra != nullptr) {
       sendError("BAD_ARGUMENT");
       return;
     }
 
-    if (!forceMotorsStop()) {
+    if (!forceMotorStop(*motor)) {
+      motors_pwm_ready = false;
       sendError("HARDWARE");
       return;
     }
-    sendMotorsTargetState();
+    sendMotorTargetState(*motor);
     return;
   }
 
@@ -498,8 +536,7 @@ static void handleMotorsCommand(char *action, char *argument, char *extra1,
   }
 
   long requested_throttle = 0;
-  if (!parseInteger(argument, requested_throttle) || extra1 != nullptr ||
-      extra2 != nullptr) {
+  if (!parseInteger(argument, requested_throttle) || extra != nullptr) {
     sendError("BAD_ARGUMENT");
     return;
   }
@@ -511,20 +548,38 @@ static void handleMotorsCommand(char *action, char *argument, char *extra1,
   }
 
   if (requested_throttle == 0) {
-    if (!forceMotorsStop()) {
+    if (!forceMotorStop(*motor)) {
+      motors_pwm_ready = false;
       sendError("HARDWARE");
       return;
     }
-    sendMotorsTargetState();
+    sendMotorTargetState(*motor);
     return;
   }
 
-  if (!setMotorsTargetPercent((uint8_t)requested_throttle)) {
+  if (!setMotorTargetPercent(*motor, (uint8_t)requested_throttle)) {
     sendError("HARDWARE");
     return;
   }
 
-  sendMotorsTargetState();
+  sendMotorTargetState(*motor);
+}
+
+static void handleAllMotorsCommand(char *action, char *argument1,
+                                   char *argument2, char *extra) {
+  if (action == nullptr || !tokenEquals(action, "STOP")) {
+    sendError("BAD_COMMAND");
+    return;
+  }
+  if (argument1 != nullptr || argument2 != nullptr || extra != nullptr) {
+    sendError("BAD_ARGUMENT");
+    return;
+  }
+  if (!forceMotorsStop()) {
+    sendError("HARDWARE");
+    return;
+  }
+  sendLine(active_client, "OK MOTORS STOP");
 }
 
 static void handleCommand(char *line) {
@@ -554,8 +609,13 @@ static void handleCommand(char *line) {
     return;
   }
 
+  if (tokenEquals(command, "MOTOR")) {
+    handleMotorCommand(arg1, arg2, arg3, arg4);
+    return;
+  }
+
   if (tokenEquals(command, "MOTORS")) {
-    handleMotorsCommand(arg1, arg2, arg3, arg4);
+    handleAllMotorsCommand(arg1, arg2, arg3, arg4);
     return;
   }
 
@@ -643,7 +703,7 @@ static void acceptClient() {
   active_client = incoming;
   has_active_client = true;
   resetCommandBuffer();
-  sendLine(active_client, "OK READY 3");
+  sendLine(active_client, "OK READY 4");
   Serial.print("TCP client connected from ");
   Serial.println(active_client.remoteIP());
 }
@@ -690,7 +750,7 @@ void setup() {
   delay(250);
 
   Serial.println();
-  Serial.println("ESP32-S3 Wi-Fi servo and dual-motor controller");
+  Serial.println("ESP32-S3 Wi-Fi servo and independent-motor controller");
   Serial.print("Servo signal pin: GPIO");
   Serial.println(SERVO_PIN);
   Serial.print("Servo slew rate: ");
@@ -699,17 +759,20 @@ void setup() {
   Serial.println("Servo PWM remains inactive until the first move command.");
 
   initializeMotorPwm();
-  Serial.print("Top motor signal pin: GPIO");
-  Serial.println(TOP_MOTOR_PIN);
-  Serial.print("Bottom motor signal pin: GPIO");
-  Serial.println(BOTTOM_MOTOR_PIN);
+  Serial.print("Motor 1 / top signal pin: GPIO");
+  Serial.println(MOTOR_1_PIN);
+  Serial.print("Motor 2 / bottom signal pin: GPIO");
+  Serial.println(MOTOR_2_PIN);
   Serial.print("Motor maximum throttle: ");
   Serial.print(MOTOR_MAX_THROTTLE_PERCENT);
   Serial.print("% / ");
   Serial.print(MOTOR_MAX_RUN_PULSE_US);
   Serial.println(" us");
-  Serial.print("Motor ramp-up rate: ");
-  Serial.print(MOTOR_SLEW_UP_US_PER_SECOND);
+  Serial.print("Motor 1 ramp-up rate: ");
+  Serial.print(MOTOR_1_SLEW_UP_US_PER_SECOND);
+  Serial.println(" us/s");
+  Serial.print("Motor 2 ramp-up rate: ");
+  Serial.print(MOTOR_2_SLEW_UP_US_PER_SECOND);
   Serial.println(" us/s");
   Serial.println("Both motors are held at zero throttle while the ESCs arm.");
 
@@ -718,7 +781,8 @@ void setup() {
 
 void loop() {
   serviceServoSlew();
-  serviceMotorSlew();
+  serviceMotorSlew(motor_1);
+  serviceMotorSlew(motor_2);
 
   const bool wifi_connected = WiFi.status() == WL_CONNECTED;
 

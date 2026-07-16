@@ -17,7 +17,9 @@ class RobotClientTests(unittest.IsolatedAsyncioTestCase):
             "PING": "OK PONG",
             "SERVO MOVE CCW 40": "OK SERVO CCW 40",
             "SERVO STOP": "OK SERVO STOP",
-            "MOTORS START 15": "OK MOTORS START 15",
+            "MOTOR 1 START 18": "OK MOTOR 1 START 18",
+            "MOTOR 1 STOP": "OK MOTOR 1 STOP",
+            "MOTOR 2 START 18": "OK MOTOR 2 START 18",
             "MOTORS STOP": "OK MOTORS STOP",
         }
 
@@ -25,7 +27,7 @@ class RobotClientTests(unittest.IsolatedAsyncioTestCase):
             reader: asyncio.StreamReader,
             writer: asyncio.StreamWriter,
         ) -> None:
-            writer.write(b"OK READY 3\n")
+            writer.write(b"OK READY 4\n")
             await writer.drain()
             while data := await reader.readline():
                 command = data.rstrip(b"\r\n").decode("ascii")
@@ -40,7 +42,7 @@ class RobotClientTests(unittest.IsolatedAsyncioTestCase):
         client = AsyncRobotClient("127.0.0.1", port, timeout=1.0)
 
         async with server:
-            self.assertEqual(await client.connect(), "OK READY 3")
+            self.assertEqual(await client.connect(), "OK READY 4")
             self.assertEqual(await client.ping(), "OK PONG")
             self.assertEqual(
                 await client.move_servo("CCW", 40),
@@ -48,8 +50,13 @@ class RobotClientTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(await client.stop_servo(), "OK SERVO STOP")
             self.assertEqual(
-                await client.start_motors(15),
-                "OK MOTORS START 15",
+                await client.start_motor(1, 18),
+                "OK MOTOR 1 START 18",
+            )
+            self.assertEqual(await client.stop_motor(1), "OK MOTOR 1 STOP")
+            self.assertEqual(
+                await client.start_motor(2, 18),
+                "OK MOTOR 2 START 18",
             )
             self.assertEqual(await client.stop_motors(), "OK MOTORS STOP")
             await client.close()
@@ -60,7 +67,9 @@ class RobotClientTests(unittest.IsolatedAsyncioTestCase):
                 "PING",
                 "SERVO MOVE CCW 40",
                 "SERVO STOP",
-                "MOTORS START 15",
+                "MOTOR 1 START 18",
+                "MOTOR 1 STOP",
+                "MOTOR 2 START 18",
                 "MOTORS STOP",
             ],
         )
@@ -70,7 +79,7 @@ class RobotClientTests(unittest.IsolatedAsyncioTestCase):
             _reader: asyncio.StreamReader,
             writer: asyncio.StreamWriter,
         ) -> None:
-            writer.write(b"OK READY 2\n")
+            writer.write(b"OK READY 3\n")
             await writer.drain()
             writer.close()
             await writer.wait_closed()
@@ -90,7 +99,7 @@ class RobotClientTests(unittest.IsolatedAsyncioTestCase):
             reader: asyncio.StreamReader,
             writer: asyncio.StreamWriter,
         ) -> None:
-            writer.write(b"OK READY 3\n")
+            writer.write(b"OK READY 4\n")
             await writer.drain()
             await reader.readline()
             writer.write(b"ERR HARDWARE\n")
@@ -105,7 +114,7 @@ class RobotClientTests(unittest.IsolatedAsyncioTestCase):
         async with server:
             await client.connect()
             with self.assertRaisesRegex(RobotCommandError, "ERR HARDWARE"):
-                await client.start_motors(15)
+                await client.start_motor(1, 18)
             await client.close()
 
 

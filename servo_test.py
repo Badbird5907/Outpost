@@ -6,7 +6,8 @@ Examples:
     python servo_test.py 192.168.1.50 cw 40
     python servo_test.py 192.168.1.50 ccw 75 --duration 2
     python servo_test.py 192.168.1.50 stop
-    python servo_test.py 192.168.1.50 motors-start 25 --duration 5
+    python servo_test.py 192.168.1.50 motor-start 1 18 --duration 3
+    python servo_test.py 192.168.1.50 motor-stop 1
     python servo_test.py 192.168.1.50 motors-stop
     python servo_test.py 192.168.1.50
 """
@@ -54,7 +55,7 @@ class ControllerClient:
         self._reader = self._socket.makefile("rb")
 
         banner = self._read_line()
-        if banner != "OK READY 3":
+        if banner != "OK READY 4":
             self.close()
             raise ControllerTestError(f"server rejected connection: {banner}")
         return banner
@@ -92,8 +93,11 @@ class ControllerClient:
     def servo_stop(self) -> str:
         return self.command("SERVO STOP")
 
-    def motors_start(self, throttle: int) -> str:
-        return self.command(f"MOTORS START {throttle}")
+    def motor_start(self, motor: int, throttle: int) -> str:
+        return self.command(f"MOTOR {motor} START {throttle}")
+
+    def motor_stop(self, motor: int) -> str:
+        return self.command(f"MOTOR {motor} STOP")
 
     def motors_stop(self) -> str:
         return self.command("MOTORS STOP")
@@ -122,8 +126,7 @@ def servo_speed(value: str) -> int:
     speed = int(value)
     if not SERVO_MIN_SPEED_PERCENT <= speed <= SERVO_MAX_SPEED_PERCENT:
         raise argparse.ArgumentTypeError(
-            f"speed must be {SERVO_MIN_SPEED_PERCENT} through "
-            f"{SERVO_MAX_SPEED_PERCENT}"
+            f"speed must be {SERVO_MIN_SPEED_PERCENT} through {SERVO_MAX_SPEED_PERCENT}"
         )
     return speed
 
@@ -136,6 +139,13 @@ def motor_throttle(value: str) -> int:
             f"{MOTOR_MAX_THROTTLE_PERCENT}"
         )
     return throttle
+
+
+def motor_number(value: str) -> int:
+    parsed = int(value)
+    if parsed not in {1, 2}:
+        raise argparse.ArgumentTypeError("motor must be 1 or 2")
+    return parsed
 
 
 def nonnegative_float(value: str) -> float:
@@ -170,14 +180,14 @@ def run_timed_move(
         time.sleep(stop_settle_seconds(speed))
 
 
-def run_timed_motors(
-    client: ControllerClient, throttle: int, duration: float
+def run_timed_motor(
+    client: ControllerClient, motor: int, throttle: int, duration: float
 ) -> None:
-    print(require_ok(client.motors_start(throttle)))
+    print(require_ok(client.motor_start(motor, throttle)))
     try:
         time.sleep(duration)
     finally:
-        print(require_ok(client.motors_stop()))
+        print(require_ok(client.motor_stop(motor)))
 
 
 def print_interactive_help() -> None:
@@ -185,7 +195,8 @@ def print_interactive_help() -> None:
     print("  cw Z             rotate clockwise at speed Z (0..100)")
     print("  ccw Z            rotate counterclockwise at speed Z (0..100)")
     print("  stop             slew smoothly to a stop")
-    print("  motors Z         ramp both motors to throttle Z (0..35)")
+    print("  motor N Z        ramp motor N to throttle Z (0..35)")
+    print("  motor-stop N     stop motor N immediately")
     print("  motors-stop      stop both motors immediately")
     print("  ping             check the connection")
     print("  help             show this command list")
@@ -226,8 +237,17 @@ def run_interactive(client: ControllerClient) -> None:
             if action in {"cw", "ccw"} and len(parts) == 2:
                 print(require_ok(client.move(action, servo_speed(parts[1]))))
                 continue
-            if action == "motors" and len(parts) == 2:
-                print(require_ok(client.motors_start(motor_throttle(parts[1]))))
+            if action == "motor" and len(parts) == 3:
+                print(
+                    require_ok(
+                        client.motor_start(
+                            motor_number(parts[1]), motor_throttle(parts[2])
+                        )
+                    )
+                )
+                continue
+            if action == "motor-stop" and len(parts) == 2:
+                print(require_ok(client.motor_stop(motor_number(parts[1]))))
                 continue
             if action == "motors-stop" and len(parts) == 1:
                 print(require_ok(client.motors_stop()))
@@ -271,16 +291,21 @@ def build_parser() -> argparse.ArgumentParser:
     add_move_parser(commands, "cw")
     add_move_parser(commands, "ccw")
     commands.add_parser("stop", help="command a smooth stop")
-    motors_start_parser = commands.add_parser(
-        "motors-start", help="ramp both motors to the requested throttle"
+    motor_start_parser = commands.add_parser(
+        "motor-start", help="ramp one motor to the requested throttle"
     )
-    motors_start_parser.add_argument("throttle", type=motor_throttle)
-    motors_start_parser.add_argument(
+    motor_start_parser.add_argument("motor", type=motor_number)
+    motor_start_parser.add_argument("throttle", type=motor_throttle)
+    motor_start_parser.add_argument(
         "--duration",
         type=nonnegative_float,
         default=DEFAULT_MOTOR_DURATION_SECONDS,
         help="run duration before an immediate motor stop (default: 5)",
     )
+    motor_stop_parser = commands.add_parser(
+        "motor-stop", help="stop one motor immediately"
+    )
+    motor_stop_parser.add_argument("motor", type=motor_number)
     commands.add_parser("motors-stop", help="stop both motors immediately")
     commands.add_parser("interactive", help="open the interactive command prompt")
     return parser
@@ -291,7 +316,7 @@ def main() -> int:
 
     try:
         with ControllerClient(args.host, args.port, args.timeout) as client:
-            print(f"Connected to {args.host}:{args.port} (protocol v3)")
+            print(f"Connected to {args.host}:{args.port} (protocol v4)")
 
             if args.action == "ping":
                 print(require_ok(client.command("PING")))
@@ -299,8 +324,10 @@ def main() -> int:
                 run_timed_move(client, args.action, args.speed, args.duration)
             elif args.action == "stop":
                 print(require_ok(client.servo_stop()))
-            elif args.action == "motors-start":
-                run_timed_motors(client, args.throttle, args.duration)
+            elif args.action == "motor-start":
+                run_timed_motor(client, args.motor, args.throttle, args.duration)
+            elif args.action == "motor-stop":
+                print(require_ok(client.motor_stop(args.motor)))
             elif args.action == "motors-stop":
                 print(require_ok(client.motors_stop()))
             else:
